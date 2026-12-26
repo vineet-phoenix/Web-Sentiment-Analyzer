@@ -1,87 +1,100 @@
-import streamlit as st
-import asyncio
-import sys
+import ipaddress
+import json
 import os
-import subprocess
+import sys
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
-from crawl4ai import (
-    AsyncWebCrawler,
-    BrowserConfig,
-    CrawlerRunConfig,
-    CacheMode
+import streamlit as st
+from dotenv import load_dotenv
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+from predict_emotion import (
+    load_tokenizer_and_model,
+    predict_emotion,
 )
 
-# -------------------------------------------------
-# 🔁 GLOBAL EVENT LOOP (CRITICAL FIX)
-# -------------------------------------------------
-
-@st.cache_resource
-def get_event_loop():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    return loop
-
-loop = get_event_loop()
+load_dotenv(Path(__file__).with_name(".env"))
+CRAWL4AI_API_KEY = os.getenv("CRAWL4AI_API_KEY", "").strip()
 
 # -------------------------------------------------
 # MODEL LOADING
 # -------------------------------------------------
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-
-from predict_emotion import (
-    predict_emotion,
-    resolve_model_dir,
-    load_tokenizer_and_model
-)
-
-MODEL_DIR = resolve_model_dir(None)
+MODEL_DIR = str(Path(__file__).resolve().parent / "models")
 loaded_model, loaded_tokenizer = load_tokenizer_and_model(MODEL_DIR)
 
 if loaded_model is None or loaded_tokenizer is None:
     st.warning("Model or tokenizer not found.")
 
-# -------------------------------------------------
-# PLAYWRIGHT INSTALL (SAFE)
-# -------------------------------------------------
-def ensure_playwright():
-    subprocess.check_call(
-        [sys.executable, "-m", "playwright", "install", "chromium"]
+
+def is_url(value: str) -> bool:
+    candidate = value.strip()
+    if not candidate or any(character.isspace() for character in candidate):
+        return False
+
+    if "://" not in candidate:
+        candidate = f"https://{candidate}"
+
+    try:
+        parsed = urlsplit(candidate)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return False
+        parsed.port
+        try:
+            ipaddress.ip_address(parsed.hostname)
+            return True
+        except ValueError:
+            return "." in parsed.hostname or parsed.hostname.lower() == "localhost"
+    except ValueError:
+        return False
+
+
+def crawl4ai_fetch(url: str, api_key: str) -> str:
+    normalized_url = url if "://" in url else f"https://{url}"
+    request = Request(
+        "https://api.crawl4ai.com/tools/scrape",
+        data=json.dumps(
+            {"url": normalized_url, "format": "md", "timeout": 90}
+        ).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
     )
 
-# -------------------------------------------------
-# CRAWL4AI SCRAPER (ASYNC, STABLE)
-# -------------------------------------------------
+    try:
+        with urlopen(request, timeout=120) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        details = error.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"Crawl4AI Cloud returned HTTP {error.code}: "
+            f"{details or error.reason}"
+        ) from error
+    except URLError as error:
+        raise RuntimeError(f"Could not reach Crawl4AI Cloud: {error.reason}") from error
+    except TimeoutError as error:
+        raise RuntimeError("Crawl4AI Cloud request timed out.") from error
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Crawl4AI Cloud returned an invalid response.") from error
 
-async def crawl4ai_fetch(url: str) -> str:
-    browser_config = BrowserConfig(
-        headless=True,
-        browser_type="chromium"
-    )
+    data = result.get("data") if isinstance(result, dict) else None
+    markdown = data.get("markdown") if isinstance(data, dict) else None
+    if not isinstance(markdown, str) or not markdown.strip():
+        if isinstance(result, dict):
+            message = result.get("error") or result.get("detail")
+        else:
+            message = None
+        raise RuntimeError(message or "Crawl4AI Cloud returned no page content.")
 
-    run_config = CrawlerRunConfig(
-        remove_overlay_elements=True,
-        process_iframes=False,
-        cache_mode=CacheMode.BYPASS,
-        word_count_threshold=10,
-        wait_until="domcontentloaded",
-        page_timeout=90_000
-    )
+    return markdown
 
-    async with AsyncWebCrawler(config=browser_config) as crawler:
-        result = await crawler.arun(url=url, config=run_config)
 
-        if not result.success:
-            return f"Error scraping page: {result.error_message}"
-
-        text = (
-            result.markdown.fit_markdown
-            if hasattr(result.markdown, "fit_markdown")
-            else result.markdown
-        )
-
-        return text
-        
 def extract_relevant_text(raw_text: str, url: str) -> str:
     lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
 
@@ -107,22 +120,18 @@ def extract_relevant_text(raw_text: str, url: str) -> str:
         for b in blocks:
             if len(b) > 80 and not b.lower().startswith("helpful"):
                 filtered.append(b)
-
     elif any(site in url for site in ["amazon.", "flipkart.", "myntra."]):
         for b in blocks:
             if len(b) > 60 and "out of 5" not in b.lower():
                 filtered.append(b)
-
     elif any(site in url for site in ["twitter.com", "x.com"]):
         for b in blocks:
-            if len(b) > 20 and not b.startswith("@"): 
+            if len(b) > 20 and not b.startswith("@"):
                 filtered.append(b)
-
     elif "reddit.com" in url:
         for b in blocks:
             if len(b) > 40 and not b.lower().startswith("level"):
                 filtered.append(b)
-
     else:
         # 🔥 Generic fallback
         for b in blocks:
@@ -146,60 +155,56 @@ def extract_relevant_text(raw_text: str, url: str) -> str:
 
     return "\n\n".join(unique)
 
-async def universal_review_scraper(url: str) -> str:
-    raw = await crawl4ai_fetch(url)
 
-    if raw.startswith("Error"):
-        return raw
+def universal_review_scraper(url: str, api_key: str) -> str:
+    raw_text = crawl4ai_fetch(url, api_key)
+    clean_text = extract_relevant_text(raw_text, url)
 
-    clean = extract_relevant_text(raw, url)
+    if not clean_text.strip():
+        raise RuntimeError("No review or post text found on the page.")
 
-    if not clean.strip():
-        return "Error: No review or post text found."
+    return clean_text
 
-    return clean
 
 # -------------------------------------------------
 # STREAMLIT UI
 # -------------------------------------------------
 
-st.title("Web Content Emotion Analyzer (crawl4ai)")
-st.write("JS-aware scraping using crawl4ai + Playwright")
+st.title("Web Sentiment Analyzer")
+st.write("Enter URL or paste text.")
 
-url = st.text_area(
-    "Enter Text",
-    height=100
-)
+user_input = st.text_area("URL or text", height=100)
 
 if st.button("Analyze Emotion"):
-    if not url:
-        st.warning("Please enter Text.")
+    if not user_input.strip():
+        st.warning("Please enter a URL or text.")
         st.stop()
 
-    with st.spinner("Ensuring Playwright is available..."):
-        try:
-            ensure_playwright()
-        except Exception as e:
-            st.error(f"Playwright install failed: {e}")
+    if is_url(user_input):
+        if not CRAWL4AI_API_KEY:
+            st.error("Set CRAWL4AI_API_KEY in your .env file to scrape URLs.")
             st.stop()
 
-    with st.spinner("Scraping webpage with crawl4ai..."):
-        scraped_content = loop.run_until_complete(
-            universal_review_scraper(url)
-        )
-    if scraped_content.startswith("Error"):
-        st.error(scraped_content)
-        st.stop()
+        with st.spinner("Scraping webpage with Crawl4AI Cloud..."):
+            try:
+                content = universal_review_scraper(
+                    user_input.strip(), CRAWL4AI_API_KEY
+                )
+            except RuntimeError as error:
+                st.error(f"Scraping failed: {error}")
+                st.stop()
 
-    st.subheader("Scraped Content")
-    st.markdown(scraped_content)
+        st.subheader("Scraped Content")
+        st.markdown(content)
+    else:
+        content = user_input.strip()
 
     with st.spinner("Predicting emotion..."):
         try:
             emotion = predict_emotion(
-                scraped_content,
+                content,
                 loaded_model,
-                loaded_tokenizer
+                loaded_tokenizer,
             )
 
             if isinstance(emotion, str) and emotion.startswith("Error"):
@@ -208,5 +213,5 @@ if st.button("Analyze Emotion"):
                 st.subheader("Predicted Emotion")
                 st.success(emotion)
 
-        except Exception as e:
-            st.error(f"Prediction failed: {e}")
+        except Exception as error:
+            st.error(f"Prediction failed: {error}")
